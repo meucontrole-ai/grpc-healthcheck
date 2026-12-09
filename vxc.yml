@@ -1,0 +1,18 @@
+lint:
+  categories:
+    correctness: "off"
+    suspicious: "off"
+    style: "off"
+    perf: "off"
+    restriction: "off"
+    pedantic: "off"
+  typed: [govet]
+  generated: strict
+fmt:
+  enable: [gofmt]
+  settings:
+    gofmt:
+      simplify: false
+test:
+  outside: all
+  vet: "on"

@@ -1,0 +1,463 @@
+# Pull requests into main (library: no deploy; unknown selection base runs every test).
+# Manual dispatch runs any mode for measurement.
+name: pr
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "CI mode"
+        type: choice
+        options: [fast, full]
+        default: fast
+      base:
+        description: "Branch the selection is measured against"
+        type: string
+        default: main
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gh-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:') && github.run_id || 'ci' }}
+  cancel-in-progress: true
+
+env:
+  CI_CPUS: "4"
+  CI_MEM: 4G
+  GOFLAGS: -trimpath
+  GOTOOLCHAIN: auto
+  GOMAXPROCS: "4"
+  GOMEMLIMIT: 5GiB
+  GOPRIVATE: github.com/meucontrole-ai/*,github.com/Known-X/*
+  CI_WEB_DIR: ${{ vars.CI_WEB_DIR }}
+
+jobs:
+  resolve:
+    name: resolve
+    if: ${{ (vars.CI_SHARDS == '2' || vars.CI_SHARDS == '3') && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && (github.base_ref != 'dev' || (vars.CI_DEV_MODE != '' && vars.CI_DEV_MODE != 'off') || contains(join(github.event.pull_request.labels.*.name, ' '), 'ci:')) && (github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      run: ${{ steps.mode.outputs.run }}
+      affected: ${{ steps.mode.outputs.affected }}
+      race: ${{ steps.mode.outputs.race }}
+      typed: ${{ steps.mode.outputs.typed }}
+      shards: ${{ steps.mode.outputs.shards }}
+      shard_list: ${{ steps.mode.outputs.shard_list }}
+      base_ref: ${{ steps.base.outputs.ref }}
+      base_sha: ${{ steps.base.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select base
+        id: base
+        env:
+          CI_ENV: ${{ github.base_ref || inputs.base }}
+          BASE_REF: ${{ github.base_ref || inputs.base }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/select-base.sh resolve
+
+      - name: Resolve mode
+        id: mode
+        env:
+          CI_ENV: ${{ github.base_ref || inputs.base }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          SHARDS: ${{ vars.CI_SHARDS }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          BASE_KIND: ${{ steps.base.outputs.kind }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/ci-mode.sh
+
+  shard-plan:
+    name: shard-plan
+    needs: resolve
+    if: ${{ needs.resolve.outputs.run == 'true' && needs.resolve.outputs.shards != '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+
+      - name: Use the time zone data of the Go release
+        run: echo "ZONEINFO=$(go env GOROOT)/lib/time/zoneinfo.zip" >> "$GITHUB_ENV"
+
+      - name: Restore CI tools
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.tool_cache }}/ci-tools
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-tools.sh') }}
+
+      - name: Restore lint, format and test result caches
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ci
+          key: ci-results-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ci-results-${{ runner.os }}-${{ github.ref_name }}-
+            ci-results-${{ runner.os }}-
+
+      - name: Install tools
+        run: bash .github/scripts/install-tools.sh vtc
+
+      - name: Download modules
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://${{ secrets.GIT_USERNAME }}:${{ secrets.GIT_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: go mod download
+
+      - name: Plan shards
+        env:
+          SHARDS: ${{ needs.resolve.outputs.shards }}
+        run: |
+          times="$HOME/.cache/ci/release/vtc-times/${GITHUB_REPOSITORY//\//_}.json"
+          args=()
+          if [ -f "$times" ]; then args+=(--times "$times"); fi
+          vtc plan test --shards "$SHARDS" "${args[@]}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan
+          path: .shinsoku/plan.json
+          include-hidden-files: true
+
+  shard:
+    name: shard ${{ matrix.shard }}
+    needs: [resolve, shard-plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.shard_list) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+
+      - name: Use the time zone data of the Go release
+        run: echo "ZONEINFO=$(go env GOROOT)/lib/time/zoneinfo.zip" >> "$GITHUB_ENV"
+
+      - name: Restore CI tools
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.tool_cache }}/ci-tools
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-tools.sh') }}
+
+      - name: Restore lint, format and test result caches
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ci
+          key: ci-results-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ci-results-${{ runner.os }}-${{ github.ref_name }}-
+            ci-results-${{ runner.os }}-
+
+      - name: Install tools
+        run: bash .github/scripts/install-tools.sh vtc
+
+      - name: Download modules
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://${{ secrets.GIT_USERNAME }}:${{ secrets.GIT_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: go mod download
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: plan
+          path: .shinsoku
+
+      - name: Test shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: nice -n 10 vtc test --shard "$((SHARD - 1))" --workers 1 --junit "$RUNNER_TEMP/shard.xml" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Locate shard record
+        if: ${{ !cancelled() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "SHARD_INDEX=$((SHARD - 1))" >> "$GITHUB_ENV"
+
+      - name: Upload shard record
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-${{ matrix.shard }}
+          path: .shinsoku/shards/${{ env.SHARD_INDEX }}
+          include-hidden-files: true
+
+  shard-check:
+    name: shard-check
+    needs: [shard-plan, shard]
+    if: ${{ !cancelled() && needs.shard-plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+
+      - name: Use the time zone data of the Go release
+        run: echo "ZONEINFO=$(go env GOROOT)/lib/time/zoneinfo.zip" >> "$GITHUB_ENV"
+
+      - name: Restore CI tools
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.tool_cache }}/ci-tools
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-tools.sh') }}
+
+      - name: Restore lint, format and test result caches
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ci
+          key: ci-results-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ci-results-${{ runner.os }}-${{ github.ref_name }}-
+            ci-results-${{ runner.os }}-
+
+      - name: Install tools
+        run: bash .github/scripts/install-tools.sh vtc
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: plan
+          path: .shinsoku
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: shard-*
+          path: .shinsoku/shards
+
+      - name: Check every unit ran exactly once
+        run: vtc check .shinsoku/plan.json .shinsoku/shards/shard-* --junit "$RUNNER_TEMP/junit.xml" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge timings for the next plan
+        if: ${{ always() && (github.ref == 'refs/heads/homolog' || github.ref == 'refs/heads/prod') }}
+        run: |
+          times="$HOME/.cache/ci/release/vtc-times/${GITHUB_REPOSITORY//\//_}.json"
+          mkdir -p "$(dirname "$times")"
+          vtc times merge "$times" .shinsoku/shards/shard-* --task test
+
+  gate:
+    name: gate
+    needs: [resolve, shard-plan, shard, shard-check]
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && (github.base_ref != 'dev' || (vars.CI_DEV_MODE != '' && vars.CI_DEV_MODE != 'off') || contains(join(github.event.pull_request.labels.*.name, ' '), 'ci:')) && (github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    outputs:
+      mode: ${{ steps.load.outputs.mode }}
+    env:
+      SPLIT: ${{ (vars.CI_SHARDS == '2' || vars.CI_SHARDS == '3') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select base
+        if: ${{ env.SPLIT != 'true' }}
+        id: base
+        env:
+          CI_ENV: ${{ github.base_ref || inputs.base }}
+          BASE_REF: ${{ github.base_ref || inputs.base }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/select-base.sh resolve
+
+      - name: Resolve mode
+        if: ${{ env.SPLIT != 'true' }}
+        id: mode
+        env:
+          CI_ENV: ${{ github.base_ref || inputs.base }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          SHARDS: ${{ vars.CI_SHARDS }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          BASE_KIND: ${{ steps.base.outputs.kind }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/ci-mode.sh
+
+      - name: Load mode
+        id: load
+        env:
+          RESOLVE_RESULT: ${{ needs.resolve.result }}
+          RESOLVED: ${{ env.SPLIT == 'true' && toJSON(needs.resolve.outputs) || toJSON(steps.mode.outputs) }}
+          SELECTED_REF: ${{ steps.base.outputs.ref || needs.resolve.outputs.base_ref }}
+          SELECTED_SHA: ${{ steps.base.outputs.sha || needs.resolve.outputs.base_sha }}
+        run: |
+          if [ "$SPLIT" = true ] && [ "$RESOLVE_RESULT" != success ]; then echo "resolve: $RESOLVE_RESULT"; exit 1; fi
+          [ -n "$(jq -r '.mode // empty' <<< "$RESOLVED")" ] || { echo "mode not resolved"; exit 1; }
+          jq -r 'to_entries[] | select(.key != "base_ref" and .key != "base_sha") | "\(.key | ascii_upcase)=\(.value)"' <<< "$RESOLVED" >> "$GITHUB_ENV"
+          { echo "BASE_REF=$SELECTED_REF"; echo "BASE_SHA=$SELECTED_SHA"; } >> "$GITHUB_ENV"
+          echo "mode=$(jq -r .mode <<< "$RESOLVED")" >> "$GITHUB_OUTPUT"
+
+      - name: Require the shard jobs
+        if: ${{ env.SPLIT == 'true' && env.RUN == 'true' }}
+        env:
+          PLAN: ${{ needs.shard-plan.result }}
+          SHARD: ${{ needs.shard.result }}
+          CHECK: ${{ needs.shard-check.result }}
+        run: |
+          want=skipped
+          if [ "$SHARDS" != 1 ]; then want=success; fi
+          fail=0
+          for pair in "shard-plan:$PLAN" "shard:$SHARD" "shard-check:$CHECK"; do
+            IFS=: read -r name got <<< "$pair"
+            [ "$got" = "$want" ] || { echo "$name: $got, want $want"; fail=1; }
+          done
+          exit "$fail"
+
+      - name: Set up Go
+        if: ${{ env.RUN == 'true' }}
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+
+      - name: Use the time zone data of the Go release
+        if: ${{ env.RUN == 'true' }}
+        run: echo "ZONEINFO=$(go env GOROOT)/lib/time/zoneinfo.zip" >> "$GITHUB_ENV"
+
+      - name: Set up Node for the web app
+        if: ${{ env.RUN == 'true' && (env.CI_WEB_DIR != '') }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Start web checks
+        if: ${{ env.RUN == 'true' && (env.CI_WEB_DIR != '') }}
+        run: bash .github/scripts/web-checks.sh start
+
+      - name: Restore CI tools
+        if: ${{ env.RUN == 'true' }}
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.tool_cache }}/ci-tools
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-tools.sh') }}
+
+      - name: Restore lint, format and test result caches
+        if: ${{ env.RUN == 'true' }}
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ci
+          key: ci-results-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ci-results-${{ runner.os }}-${{ github.ref_name }}-
+            ci-results-${{ runner.os }}-
+
+      - name: Install tools
+        if: ${{ env.RUN == 'true' }}
+        env:
+          GOTOOLCHAIN: auto
+        run: bash .github/scripts/install-tools.sh vxc
+
+      - name: Select cache tier
+        if: ${{ env.RUN == 'true' }}
+        run: |
+          tier="pr"
+          case "$GITHUB_REF" in refs/heads/homolog|refs/heads/prod) tier=release ;; esac
+          root="$HOME/.cache/ci/$tier"
+          mkdir -p "$root/vxlint" "$root/vxfmt" "$root/vxtest"
+          {
+            echo "CI_LINT_CACHE=$root/vxlint"
+            echo "CI_FMT_CACHE=$root/vxfmt"
+            echo "CI_TEST_CACHE=$root/vxtest"
+          } >> "$GITHUB_ENV"
+
+      - name: Download modules
+        if: ${{ env.RUN == 'true' }}
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://${{ secrets.GIT_USERNAME }}:${{ secrets.GIT_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: go mod download
+
+      - name: Format
+        if: ${{ env.RUN == 'true' }}
+        run: nice -n 10 vxc fmt -check -cache-dir "$CI_FMT_CACHE" -workers 2 .
+
+      - name: Lint
+        if: ${{ env.RUN == 'true' }}
+        run: |
+          typed=()
+          if [ "$TYPED" != true ]; then typed=(-typed none); fi
+          nice -n 10 vxc lint "${typed[@]}" -cache-dir "$CI_LINT_CACHE" -workers 2 -format github ./...
+
+      - name: Vet
+        if: ${{ env.RUN == 'true' }}
+        run: nice -n 10 go vet ./...
+
+      - name: Vulnerability check
+        if: ${{ env.RUN == 'true' }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+      - name: Test
+        if: ${{ env.RUN == 'true' && (env.SHARDS == '1') }}
+        run: |
+          args=(-cpus "$CI_CPUS" -procs "$CI_CPUS" -memory "$CI_MEM" -cache "$CI_TEST_CACHE")
+          flags=(-timeout=15m)
+          if [ "$AFFECTED" = true ]; then args+=(-base "$BASE_REF" -outside none); [ "$MODE" != fast ] || args+=(-granularity test); else args+=(-all); fi
+          if [ "$RACE" = true ]; then flags+=(-race); fi
+          log="$RUNNER_TEMP/vxtest.log"
+          nice -n 10 vxc test "${args[@]}" -- "${flags[@]}" 2>&1 | tee "$log"
+          if [ "$AFFECTED" = true ] && grep -q '^vxtest: every package' "$log"; then
+            echo "::warning::selection fell back to every package"
+          fi
+
+      - name: Wait for web checks
+        if: ${{ env.RUN == 'true' && (env.CI_WEB_DIR != '') }}
+        run: bash .github/scripts/web-checks.sh wait

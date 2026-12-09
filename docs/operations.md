@@ -14,7 +14,7 @@ After editing `proto/meucontrole/health/v1/health.proto`, run the `protoc` comma
 
 ## CI
 
-`.github/workflows/ci.yml` runs vet, race tests and govulncheck on the latest Go 1.26 patch on pushes to `main` and on pull requests.
+`.github/workflows/pr.yml` runs vxfmt, vxlint, build, vet, vxtest and govulncheck on GitHub-hosted runners (public repository) on pull requests into `main` and on manual dispatch, in modes off, fast, selective and full (`vxc.yml` holds the lint config). The base is never `main`, so every test runs. govulncheck runs in every mode.
 
 ## Dependency updates
 
